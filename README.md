@@ -26,6 +26,12 @@ Requires macOS 13 or later, on Apple silicon or Intel.
 - Drag the window near a spot and a highlight shows where it will land. Drop it anywhere else to leave it there, or hold `⌥` to drag without snapping.
 - With the system picture-in-picture, hold `⌘` while dragging to place it freely; macOS moves it to a corner otherwise.
 
+### Your own positions
+
+Put the window where you want it (hold `⌥` while dragging so it doesn't snap), then right-click it and choose **Save Custom Position**, or choose that from the menu-bar menu. Saved positions work like the default ones: drag to them, resize in place, or press `⌃⌥1` to `⌃⌥9`. Rename or delete them from either menu.
+
+Turn any of the nine default positions on or off under **Default Positions** in the menu.
+
 ## Updates
 
 PiPSnap asks GitHub once a day whether there is a new version. If there is, its menu-bar icon gets a dot and the menu offers the update; nothing is downloaded or installed until you choose it. Turn this off with **Check Automatically** in the menu, or use **Check for Updates…** at any time.
