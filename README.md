@@ -22,7 +22,7 @@ Requires macOS 13 or later, on Apple silicon or Intel.
 | **Bottom** | `⌃⌥Z` | `⌃⌥X` | `⌃⌥C` |
 
 - `⌃⌥` with numpad 1–9 does the same.
-- `⌃⌥=` and `⌃⌥-` make the window bigger or smaller. A snapped window stays in its spot.
+- `⌃⌥=` and `⌃⌥-` make the window bigger or smaller, or drag its edges. A snapped window stays in its spot while it changes size.
 - Drag the window near a spot and a highlight shows where it will land. Drop it anywhere else to leave it there, or hold `⌥` to drag without snapping.
 - With the system picture-in-picture, hold `⌘` while dragging to place it freely; macOS moves it to a corner otherwise.
 
