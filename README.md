@@ -28,7 +28,9 @@ Requires macOS 13 or later, on Apple silicon or Intel.
 
 ## Updates
 
-Choose **Check for Updates…** in the menu. PiPSnap only contacts GitHub when you ask it to, and only installs updates signed with the same certificate as the copy you have.
+PiPSnap asks GitHub once a day whether there is a new version. If there is, its menu-bar icon gets a dot and the menu offers the update; nothing is downloaded or installed until you choose it. Turn this off with **Check Automatically** in the menu, or use **Check for Updates…** at any time.
+
+Only updates signed with the same certificate as the copy you have are installed.
 
 ## Build
 
