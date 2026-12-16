@@ -175,50 +175,18 @@ enum PiP {
         return Slot.allCases.filter { distance($0) <= tolerance }.min { distance($0) < distance($1) }
     }
 
-    /// Scales every PiP window, keeping its proportions. Snapped windows stay in their slot;
-    /// free ones grow around their center. Returns how many windows changed size.
     @discardableResult
-    static func resize(by factor: CGFloat) -> Int {
-        windows().filter { resize($0, by: factor) }.count
-    }
-
-    private static func resize(_ window: AXUIElement, by factor: CGFloat) -> Bool {
-        guard let before = frame(of: window), before.width > 0, before.height > 0,
-              let screen = screen(containing: before) else { return false }
-        let slot = snappedSlot(of: window, frame: before)
-        let area = screen.visibleFrame
-        let largest = min(area.width / before.width, area.height / before.height)
-        let scale = min(max(factor, min(1, 160 / before.width)), largest)
-        var size = CGSize(width: (before.width * scale).rounded(), height: (before.height * scale).rounded())
-
-        // Move first so a growing window has room and isn't clipped at the screen edge.
-        func origin(for size: CGSize) -> CGPoint {
-            if let slot { return target(for: slot, size: size, on: screen) }
-            let topLeft = target(for: .topLeft, size: size, on: screen)
-            let bottomRight = target(for: .bottomRight, size: size, on: screen)
-            return CGPoint(x: min(max(before.midX - size.width / 2, topLeft.x), bottomRight.x).rounded(),
-                           y: min(max(before.midY - size.height / 2, topLeft.y), bottomRight.y).rounded())
-        }
-        cancelPendingCorrections()
-        setPosition(window, origin(for: size))
-        if let value = AXValueCreate(.cgSize, &size) {
-            AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, value)
-        }
-        // The app may have picked a slightly different size, so place it using the real one.
-        guard let after = frame(of: window) else { return false }
-        if let slot {
-            place(window, in: slot)
-        } else {
-            setPosition(window, origin(for: after.size))
-        }
-        return abs(after.width - before.width) > 1
-    }
-
-    @discardableResult
-    private static func setPosition(_ window: AXUIElement, _ origin: CGPoint) -> Bool {
+    static func setPosition(_ window: AXUIElement, _ origin: CGPoint) -> Bool {
         var point = origin
         guard let value = AXValueCreate(.cgPoint, &point) else { return false }
         return AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, value) == .success
+    }
+
+    @discardableResult
+    static func setSize(_ window: AXUIElement, _ size: CGSize) -> Bool {
+        var size = size
+        guard let value = AXValueCreate(.cgSize, &size) else { return false }
+        return AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, value) == .success
     }
 
     /// Moves one window to `slot` on the screen it is currently on.
@@ -226,6 +194,15 @@ enum PiP {
     static func move(_ window: AXUIElement, to slot: Slot) -> Bool {
         guard let current = frame(of: window), let screen = screen(containing: current) else { return false }
         return setPosition(window, target(for: slot, size: current.size, on: screen))
+    }
+
+    /// True if the user dragged an edge or corner, rather than moving the window.
+    static func wasResized(from before: CGRect, to now: CGRect) -> Bool {
+        if abs(now.width - before.width) > 2 { return true }
+        // Chrome's hover title bar changes the height during a plain move, so for height-only
+        // changes also require that the top or bottom edge and the sides stayed put.
+        return abs(now.height - before.height) > 2 && abs(now.minX - before.minX) < 3
+            && (abs(now.minY - before.minY) < 3 || abs(now.maxY - before.maxY) < 3)
     }
 
     /// How close (in points) a dragged window must be to a slot for it to snap there.
@@ -338,13 +315,15 @@ final class DragSnapper {
     private var tracked: [(window: AXUIElement, frame: CGRect)] = []
     private var monitors: [Any] = []
     private let overlay = SnapOverlay()
+    private let resizer: LiveResizer
     private var lastCheck: TimeInterval = 0
 
     /// Whether moving a window near a slot snaps it. Keeping a snapped window in place
     /// after it is resized works either way.
     var snapsOnDrag = true
 
-    init() {
+    init(resizer: LiveResizer) {
+        self.resizer = resizer
         let handlers: [(NSEvent.EventTypeMask, () -> Void)] = [
             (.leftMouseDown, { [weak self] in self?.mouseDown() }),
             (.leftMouseDragged, { [weak self] in self?.mouseDragged() }),
@@ -357,22 +336,13 @@ final class DragSnapper {
         }
     }
 
-    /// True if the user dragged an edge or corner, rather than moving the window.
-    private func wasResized(from before: CGRect, to now: CGRect) -> Bool {
-        if abs(now.width - before.width) > 2 { return true }
-        // Chrome's hover title bar changes the height during a plain move, so for height-only
-        // changes also require that the top or bottom edge and the sides stayed put.
-        return abs(now.height - before.height) > 2 && abs(now.minX - before.minX) < 3
-            && (abs(now.minY - before.minY) < 3 || abs(now.maxY - before.maxY) < 3)
-    }
-
     /// The window being dragged and the slot it would snap to, if it is close enough to one.
     private func candidate() -> (window: AXUIElement, target: CGRect, slot: Slot)? {
         guard snapsOnDrag, !NSEvent.modifierFlags.contains(.option) else { return nil }
         for (window, before) in tracked {
             guard let now = PiP.frame(of: window) else { continue }
             let moved = hypot(now.minX - before.minX, now.minY - before.minY) > 8
-            guard moved, !wasResized(from: before, to: now) else { continue }
+            guard moved, !PiP.wasResized(from: before, to: now) else { continue }
             guard let hit = PiP.snapTarget(near: now) else { return nil }
             return (window, hit.frame, hit.slot)
         }
@@ -386,10 +356,16 @@ final class DragSnapper {
         tracked = PiP.windows().compactMap { window in
             PiP.frame(of: window).map { (window, $0) }
         }
+        let mouse = CGPoint(x: NSEvent.mouseLocation.x,
+                            y: (NSScreen.screens.first?.frame.height ?? 0) - NSEvent.mouseLocation.y)
+        if let held = tracked.first(where: { $0.frame.insetBy(dx: -8, dy: -8).contains(mouse) }),
+           let slot = PiP.snappedSlot(of: held.window, frame: held.frame) {
+            resizer.arm(window: held.window, slot: slot, frame: held.frame, mouse: mouse)
+        }
     }
 
     private func mouseDragged() {
-        guard !tracked.isEmpty else { return }
+        guard !tracked.isEmpty, !resizer.isDrivingMouse else { return }
         let now = ProcessInfo.processInfo.systemUptime
         guard now - lastCheck > 1.0 / 30 else { return }
         lastCheck = now
@@ -402,6 +378,11 @@ final class DragSnapper {
 
     private func mouseUp() {
         guard !tracked.isEmpty else { return }
+        if resizer.isDrivingMouse {       // the mouse-up that hands the resize over to PiPSnap
+            tracked = []
+            overlay.hide()
+            return
+        }
         let started = tracked
         let hit = candidate()
         tracked = []
@@ -411,9 +392,9 @@ final class DragSnapper {
             PiP.place(hit.window, in: hit.slot, settle: 0.6)
             return
         }
-        // A snapped window whose edge was dragged goes back to its slot at the new size.
+        // Fallback if live resizing couldn't take over: put the window back at its new size.
         for (window, before) in started {
-            guard let now = PiP.frame(of: window), wasResized(from: before, to: now),
+            guard let now = PiP.frame(of: window), PiP.wasResized(from: before, to: now),
                   let slot = PiP.snappedSlot(of: window, frame: before) else { continue }
             PiP.place(window, in: slot)
         }
@@ -510,7 +491,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var hotKeys: HotKeys!
     private static let biggerID = 100, smallerID = 101
-    private let dragSnapper = DragSnapper()
+    private let resizer = LiveResizer()
+    private lazy var dragSnapper = DragSnapper(resizer: resizer)
     private let dragItem = NSMenuItem(title: "Snap When Dragging", action: #selector(toggleDragSnap), keyEquivalent: "")
     private let accessItem = NSMenuItem(title: "", action: #selector(openAccessibilitySettings), keyEquivalent: "")
     private let updateItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
@@ -614,6 +596,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             PiP.requestTrust()
             return
         }
+        resizer.stop()
         if PiP.snap(to: slot) == 0 { NSSound.beep() }
     }
 
@@ -625,7 +608,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             PiP.requestTrust()
             return
         }
-        if PiP.resize(by: factor) == 0 { NSSound.beep() }
+        // Windows are resized one at a time; with several open, the first one found is used.
+        guard let window = PiP.windows().first, resizer.scale(window, by: factor) else {
+            NSSound.beep()
+            return
+        }
     }
 
     @objc private func toggleDragSnap() {
@@ -698,21 +685,21 @@ if CommandLine.arguments.contains("--dump") {
     exit(0)
 }
 
+let commandLineResizer = LiveResizer()
+
 // `PiPSnap --snap 0…8`, `--bigger`, `--smaller`: run one action and exit (for scripts).
 do {
     let args = CommandLine.arguments
     var ran = true
     if let i = args.firstIndex(of: "--snap"), i + 1 < args.count, let n = Int(args[i + 1]), let slot = Slot(rawValue: n) {
         PiP.snap(to: slot)
-    } else if args.contains("--bigger") {
-        PiP.resize(by: PiP.resizeStep)
-    } else if args.contains("--smaller") {
-        PiP.resize(by: 1 / PiP.resizeStep)
+    } else if args.contains("--bigger") || args.contains("--smaller"), let window = PiP.windows().first {
+        _ = commandLineResizer.scale(window, by: args.contains("--bigger") ? PiP.resizeStep : 1 / PiP.resizeStep)
     } else {
         ran = false
     }
     if ran {
-        RunLoop.main.run(until: Date().addingTimeInterval(0.4))   // let the delayed correction run
+        RunLoop.main.run(until: Date().addingTimeInterval(0.8))   // let the motion finish
         exit(0)
     }
 }
