@@ -8,7 +8,7 @@ import Cocoa
 /// The event tap that makes this possible is only switched on while a snapped PiP is held.
 final class LiveResizer {
     enum Anchor {
-        case slot(Slot)
+        case spot(Spot)
         case center(CGPoint)
     }
 
@@ -25,7 +25,7 @@ final class LiveResizer {
 
     private struct Grab {
         let window: AXUIElement
-        let slot: Slot
+        let spot: Spot
         let frame: CGRect
         let mouse: CGPoint
     }
@@ -47,11 +47,11 @@ final class LiveResizer {
     // MARK: Mouse
 
     /// Call when the mouse goes down on a snapped window, in case it turns into a resize.
-    func arm(window: AXUIElement, slot: Slot, frame: CGRect, mouse: CGPoint) {
+    func arm(window: AXUIElement, spot: Spot, frame: CGRect, mouse: CGPoint) {
         stop()
         guard let tap = tap ?? makeTap() else { return }
         self.tap = tap
-        grab = Grab(window: window, slot: slot, frame: frame, mouse: mouse)
+        grab = Grab(window: window, spot: spot, frame: frame, mouse: mouse)
         CGEvent.tapEnable(tap: tap, enable: true)
     }
 
@@ -95,7 +95,7 @@ final class LiveResizer {
             }
             guard let now = PiP.frame(of: grab.window) else { disarm(); return true }
             if PiP.wasResized(from: grab.frame, to: now) {
-                guard start(grab.window, anchor: .slot(grab.slot), from: now) else { disarm(); return true }
+                guard start(grab.window, anchor: .spot(grab.spot), from: now) else { disarm(); return true }
                 isDragging = true
                 session?.target = width(for: event.location, grab)
                 event.type = .leftMouseUp      // ends the app's own resize
@@ -122,9 +122,12 @@ final class LiveResizer {
         let nearestX = min(toLeft, toRight), nearestY = min(toTop, toBottom)
         let reach = max(16, min(nearestX, nearestY))
 
-        // Centered windows grow on both sides at once, so the edge moves half as far.
-        var grewX = (mouse.x - grab.mouse.x) * (toLeft < toRight ? -1 : 1) * (grab.slot.column == 1 ? 2 : 1)
-        var grewY = (mouse.y - grab.mouse.y) * (toTop < toBottom ? -1 : 1) * (grab.slot.row == 1 ? 2 : 1)
+        // Away from the screen edges a window grows on both sides, so the held edge only gets part
+        // of the growth. Scale up to keep it under the mouse, unless that edge is (nearly) fixed.
+        func boost(_ part: CGFloat) -> CGFloat { part < 0.25 ? 1 : 1 / part }
+        let left = toLeft < toRight, top = toTop < toBottom
+        var grewX = (mouse.x - grab.mouse.x) * (left ? -1 : 1) * boost(left ? grab.spot.x : 1 - grab.spot.x)
+        var grewY = (mouse.y - grab.mouse.y) * (top ? -1 : 1) * boost(top ? grab.spot.y : 1 - grab.spot.y)
         let usesX = nearestX <= reach, usesY = nearestY <= reach
         if usesX && usesY {
             // Corner: follow the mouse along the window's diagonal.
@@ -147,7 +150,7 @@ final class LiveResizer {
             return changed
         }
         guard let frame = PiP.frame(of: window) else { return false }
-        let anchor = PiP.snappedSlot(of: window, frame: frame).map(Anchor.slot)
+        let anchor = PiP.snappedSpot(of: window, frame: frame).map(Anchor.spot)
             ?? .center(CGPoint(x: frame.midX, y: frame.midY))
         guard start(window, anchor: anchor, from: frame), let limits = session?.limits else { return false }
         session?.target = clamp(frame.width * factor, limits)
@@ -197,7 +200,7 @@ final class LiveResizer {
             apply(goal, to: &s)
             let (window, anchor) = (s.window, s.anchor)
             endMotion()
-            if case .slot(let slot) = anchor { PiP.place(window, in: slot) }
+            if case .spot(let spot) = anchor { PiP.place(window, in: spot) }
             return
         }
         // Critically damped spring: starts gently, settles without overshooting.
@@ -237,11 +240,11 @@ final class LiveResizer {
 
     private func origin(of size: CGSize, _ s: Session) -> CGPoint {
         switch s.anchor {
-        case .slot(let slot):
-            return PiP.target(for: slot, size: size, on: s.screen)
+        case .spot(let spot):
+            return PiP.target(for: spot, size: size, on: s.screen)
         case .center(let center):
-            let first = PiP.target(for: .topLeft, size: size, on: s.screen)
-            let last = PiP.target(for: .bottomRight, size: size, on: s.screen)
+            let first = PiP.target(for: Slot.topLeft.spot, size: size, on: s.screen)
+            let last = PiP.target(for: Slot.bottomRight.spot, size: size, on: s.screen)
             return CGPoint(x: clamp(center.x - size.width / 2, first.x...max(first.x, last.x)).rounded(),
                            y: clamp(center.y - size.height / 2, first.y...max(first.y, last.y)).rounded())
         }

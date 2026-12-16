@@ -102,26 +102,27 @@ enum PiP {
         return CGRect(origin: point, size: size)
     }
 
-    /// Where a window of `size` should go for `slot`, in Accessibility coordinates.
-    static func target(for slot: Slot, size: CGSize, on screen: NSScreen) -> CGPoint {
+    /// The usable part of a screen in Accessibility coordinates (origin = top left of the primary screen).
+    private static func area(of screen: NSScreen) -> CGRect {
         let primaryHeight = NSScreen.screens.first?.frame.height ?? screen.frame.height
         let vf = screen.visibleFrame
-        // Flip the usable area into top-left-origin coordinates.
-        let area = CGRect(x: vf.minX, y: primaryHeight - vf.maxY, width: vf.width, height: vf.height)
+        return CGRect(x: vf.minX, y: primaryHeight - vf.maxY, width: vf.width, height: vf.height)
+            .insetBy(dx: margin, dy: margin)
+    }
 
-        let x: CGFloat
-        switch slot.column {
-        case 0: x = area.minX + margin
-        case 1: x = area.midX - size.width / 2
-        default: x = area.maxX - size.width - margin
-        }
-        let y: CGFloat
-        switch slot.row {
-        case 0: y = area.minY + margin
-        case 1: y = area.midY - size.height / 2
-        default: y = area.maxY - size.height - margin
-        }
-        return CGPoint(x: x.rounded(), y: y.rounded())
+    /// Where a window of `size` should go for `spot`, in Accessibility coordinates.
+    static func target(for spot: Spot, size: CGSize, on screen: NSScreen) -> CGPoint {
+        let area = area(of: screen)
+        return CGPoint(x: (area.minX + (area.width - size.width) * spot.x).rounded(),
+                       y: (area.minY + (area.height - size.height) * spot.y).rounded())
+    }
+
+    /// The reverse of `target`: how the free space around a window is divided. Always on screen.
+    static func share(of axFrame: CGRect, on screen: NSScreen) -> CGPoint {
+        let area = area(of: screen)
+        func share(_ offset: CGFloat, _ free: CGFloat) -> CGFloat { free < 1 ? 0.5 : min(max(offset / free, 0), 1) }
+        return CGPoint(x: share(axFrame.minX - area.minX, area.width - axFrame.width),
+                       y: share(axFrame.minY - area.minY, area.height - axFrame.height))
     }
 
     static func screen(containing axFrame: CGRect) -> NSScreen? {
@@ -130,29 +131,29 @@ enum PiP {
         return NSScreen.screens.first { $0.frame.contains(center) } ?? NSScreen.main
     }
 
-    /// Snaps every PiP window to `slot` on the screen it is already on.
+    /// Snaps every PiP window to `spot` on the screen it is already on.
     /// Returns how many windows were moved.
     @discardableResult
-    static func snap(to slot: Slot) -> Int {
-        windows().filter { place($0, in: slot) }.count
+    static func snap(to spot: Spot) -> Int {
+        windows().filter { place($0, in: spot) }.count
     }
 
-    // Slots windows were last put in; settles ties when a big window is near several slots.
-    private static var remembered: [(window: AXUIElement, slot: Slot)] = []
+    // Where windows were last put; settles ties when a big window is near several spots.
+    private static var remembered: [(window: AXUIElement, spot: Spot)] = []
     // Bumped by every placement so that a delayed correction never overrides a newer action.
     private static var generation = 0
 
-    /// Moves a window to `slot`, then corrects it once more after `settle` seconds
+    /// Moves a window to `spot`, then corrects it once more after `settle` seconds
     /// in case the owning app was still animating or resizing it.
     @discardableResult
-    static func place(_ window: AXUIElement, in slot: Slot, settle: TimeInterval = 0.25) -> Bool {
+    static func place(_ window: AXUIElement, in spot: Spot, settle: TimeInterval = 0.25) -> Bool {
         remembered.removeAll { CFEqual($0.window, window) || frame(of: $0.window) == nil }
-        remembered.append((window, slot))
+        remembered.append((window, spot))
         generation += 1
         let current = generation
-        let ok = move(window, to: slot)
+        let ok = move(window, to: spot)
         DispatchQueue.main.asyncAfter(deadline: .now() + settle) {
-            if generation == current { move(window, to: slot) }
+            if generation == current { move(window, to: spot) }
         }
         return ok
     }
@@ -160,19 +161,21 @@ enum PiP {
     /// Call when the user takes hold of a window, so pending corrections don't fight them.
     static func cancelPendingCorrections() { generation += 1 }
 
-    /// The slot a window is sitting in, or nil if it was placed freely.
-    static func snappedSlot(of window: AXUIElement, frame axFrame: CGRect) -> Slot? {
+    /// The spot a window is sitting in, or nil if it was placed freely.
+    static func snappedSpot(of window: AXUIElement, frame axFrame: CGRect) -> Spot? {
         guard let screen = screen(containing: axFrame) else { return nil }
         // Loose enough to allow for Chrome's hover title bar (about 15 pt).
-        let tolerance: CGFloat = 24
-        func distance(_ slot: Slot) -> CGFloat {
-            let p = target(for: slot, size: axFrame.size, on: screen)
-            return hypot(p.x - axFrame.minX, p.y - axFrame.minY)
+        let near = SpotStore.active.map { ($0, distance(from: axFrame, to: $0, on: screen)) }.filter { $0.1 <= 24 }
+        if let known = remembered.first(where: { CFEqual($0.window, window) })?.spot,
+           let match = near.first(where: { $0.0.id == known.id }) {
+            return match.0
         }
-        if let known = remembered.first(where: { CFEqual($0.window, window) })?.slot, distance(known) <= tolerance {
-            return known
-        }
-        return Slot.allCases.filter { distance($0) <= tolerance }.min { distance($0) < distance($1) }
+        return near.min { $0.1 < $1.1 }?.0
+    }
+
+    private static func distance(from axFrame: CGRect, to spot: Spot, on screen: NSScreen) -> CGFloat {
+        let p = target(for: spot, size: axFrame.size, on: screen)
+        return hypot(p.x - axFrame.minX, p.y - axFrame.minY)
     }
 
     @discardableResult
@@ -189,11 +192,11 @@ enum PiP {
         return AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, value) == .success
     }
 
-    /// Moves one window to `slot` on the screen it is currently on.
+    /// Moves one window to `spot` on the screen it is currently on.
     @discardableResult
-    static func move(_ window: AXUIElement, to slot: Slot) -> Bool {
+    static func move(_ window: AXUIElement, to spot: Spot) -> Bool {
         guard let current = frame(of: window), let screen = screen(containing: current) else { return false }
-        return setPosition(window, target(for: slot, size: current.size, on: screen))
+        return setPosition(window, target(for: spot, size: current.size, on: screen))
     }
 
     /// True if the user dragged an edge or corner, rather than moving the window.
@@ -205,37 +208,32 @@ enum PiP {
             && (abs(now.minY - before.minY) < 3 || abs(now.maxY - before.maxY) < 3)
     }
 
-    /// How close (in points) a dragged window must be to a slot for it to snap there.
+    /// How close (in points) a dragged window must be to a spot for it to snap there.
     static let snapDistance: CGFloat = 150
 
-    /// The slot the window is close enough to snap into, with the frame it would get there.
-    static func snapTarget(near axFrame: CGRect) -> (slot: Slot, frame: CGRect)? {
+    /// The spot the window is close enough to snap into, with the frame it would get there.
+    static func snapTarget(near axFrame: CGRect) -> (spot: Spot, frame: CGRect)? {
         guard let screen = screen(containing: axFrame) else { return nil }
-        var best: (slot: Slot, frame: CGRect, distance: CGFloat)?
-        for slot in Slot.allCases {
-            let p = target(for: slot, size: axFrame.size, on: screen)
-            let d = hypot(p.x - axFrame.minX, p.y - axFrame.minY)
-            if d <= snapDistance, d < (best?.distance ?? .infinity) {
-                best = (slot, CGRect(origin: p, size: axFrame.size), d)
-            }
-        }
-        return best.map { ($0.slot, $0.frame) }
+        let nearest = SpotStore.active.map { ($0, distance(from: axFrame, to: $0, on: screen)) }.min { $0.1 < $1.1 }
+        guard let (spot, distance) = nearest, distance <= snapDistance else { return nil }
+        return (spot, CGRect(origin: target(for: spot, size: axFrame.size, on: screen), size: axFrame.size))
     }
 
-    /// Cheap check (no Accessibility calls) for whether the cursor is over something
+    /// The mouse in Accessibility coordinates.
+    static var mouseLocation: CGPoint {
+        CGPoint(x: NSEvent.mouseLocation.x, y: (NSScreen.screens.first?.frame.height ?? 0) - NSEvent.mouseLocation.y)
+    }
+
+    /// Cheap check (no Accessibility calls) for whether a point is over something
     /// that could be a PiP window: a PIPAgent window or an app's floating window.
-    static func cursorIsOverFloatingWindow() -> Bool {
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-        let mouse = NSEvent.mouseLocation
-        let point = CGPoint(x: mouse.x, y: primaryHeight - mouse.y)
+    static func floatingWindowExists(at point: CGPoint, reach: CGFloat) -> Bool {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
             return true
         }
         for info in list {
             guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
-                  // Resize handles reach slightly outside the window.
-                  bounds.insetBy(dx: -8, dy: -8).contains(point) else { continue }
+                  bounds.insetBy(dx: -reach, dy: -reach).contains(point) else { continue }
             let owner = info[kCGWindowOwnerName as String] as? String ?? ""
             let layer = info[kCGWindowLayer as String] as? Int ?? 0
             if owner == "PIPAgent" || (layer > 0 && layer < 20) { return true }
@@ -308,8 +306,8 @@ final class SnapOverlay {
     }
 }
 
-/// Watches mouse drags. While a PiP window is dragged close to one of the nine slots,
-/// the slot is highlighted; releasing there snaps the window in. Anywhere else
+/// Watches mouse drags. While a PiP window is dragged close to one of the spots,
+/// the spot is highlighted; releasing there snaps the window in. Anywhere else
 /// (or with ⌥ held) the window stays where it was dropped.
 final class DragSnapper {
     private var tracked: [(window: AXUIElement, frame: CGRect)] = []
@@ -337,30 +335,30 @@ final class DragSnapper {
     }
 
     /// The window being dragged and the slot it would snap to, if it is close enough to one.
-    private func candidate() -> (window: AXUIElement, target: CGRect, slot: Slot)? {
+    private func candidate() -> (window: AXUIElement, target: CGRect, spot: Spot)? {
         guard snapsOnDrag, !NSEvent.modifierFlags.contains(.option) else { return nil }
         for (window, before) in tracked {
             guard let now = PiP.frame(of: window) else { continue }
             let moved = hypot(now.minX - before.minX, now.minY - before.minY) > 8
             guard moved, !PiP.wasResized(from: before, to: now) else { continue }
             guard let hit = PiP.snapTarget(near: now) else { return nil }
-            return (window, hit.frame, hit.slot)
+            return (window, hit.frame, hit.spot)
         }
         return nil
     }
 
     private func mouseDown() {
         tracked = []
-        guard PiP.isTrusted, PiP.cursorIsOverFloatingWindow() else { return }
+        guard PiP.isTrusted, // Resize handles reach slightly outside the window.
+              PiP.floatingWindowExists(at: PiP.mouseLocation, reach: 8) else { return }
         PiP.cancelPendingCorrections()
         tracked = PiP.windows().compactMap { window in
             PiP.frame(of: window).map { (window, $0) }
         }
-        let mouse = CGPoint(x: NSEvent.mouseLocation.x,
-                            y: (NSScreen.screens.first?.frame.height ?? 0) - NSEvent.mouseLocation.y)
+        let mouse = PiP.mouseLocation
         if let held = tracked.first(where: { $0.frame.insetBy(dx: -8, dy: -8).contains(mouse) }),
-           let slot = PiP.snappedSlot(of: held.window, frame: held.frame) {
-            resizer.arm(window: held.window, slot: slot, frame: held.frame, mouse: mouse)
+           let spot = PiP.snappedSpot(of: held.window, frame: held.frame) {
+            resizer.arm(window: held.window, spot: spot, frame: held.frame, mouse: mouse)
         }
     }
 
@@ -389,14 +387,14 @@ final class DragSnapper {
         overlay.hide()
         if let hit {
             // The system PiP animates to a corner by itself after a drag; correct it once it settles.
-            PiP.place(hit.window, in: hit.slot, settle: 0.6)
+            PiP.place(hit.window, in: hit.spot, settle: 0.6)
             return
         }
         // Fallback if live resizing couldn't take over: put the window back at its new size.
         for (window, before) in started {
             guard let now = PiP.frame(of: window), PiP.wasResized(from: before, to: now),
-                  let slot = PiP.snappedSlot(of: window, frame: before) else { continue }
-            PiP.place(window, in: slot)
+                  let spot = PiP.snappedSpot(of: window, frame: before) else { continue }
+            PiP.place(window, in: spot)
         }
     }
 }
@@ -419,6 +417,11 @@ final class HotKeys {
         }, 1, &spec, nil, nil)
     }
 
+    func unregisterAll() {
+        refs.forEach { UnregisterEventHotKey($0) }
+        refs = []
+    }
+
     func register(keyCode: Int, modifiers: Int, id: Int) {
         var ref: EventHotKeyRef?
         let hotKeyID = EventHotKeyID(signature: OSType(0x50695053) /* 'PiPS' */, id: UInt32(id))
@@ -431,34 +434,57 @@ final class HotKeys {
 
 // MARK: - Menu bar UI
 
-/// 3×3 button grid shown at the top of the menu.
+/// 3×3 button grid: at the top of the menu it snaps, in the Default Positions menu it switches slots on and off.
 final class GridView: NSView {
+    enum Mode { case snap, toggle }
     var onPick: ((Slot) -> Void)?
+    private let mode: Mode
+    private var buttons: [NSButton] = []
 
-    init() {
+    init(mode: Mode) {
+        self.mode = mode
         let cell: CGFloat = 44, gap: CGFloat = 6, pad: CGFloat = 14
         let side = pad * 2 + cell * 3 + gap * 2
         super.init(frame: NSRect(x: 0, y: 0, width: max(side, 220), height: side))
         let left = (frame.width - (cell * 3 + gap * 2)) / 2
         for slot in Slot.allCases {
             let button = NSButton(title: slot.arrow, target: self, action: #selector(pick(_:)))
+            if mode == .toggle { button.setButtonType(.pushOnPushOff) }
             button.bezelStyle = .regularSquare
             button.font = .systemFont(ofSize: 18, weight: .medium)
             button.tag = slot.rawValue
-            button.toolTip = "\(slot.title)  (⌃⌥\(slot.letter))"
             button.setAccessibilityLabel(slot.title)
             button.frame = NSRect(x: left + CGFloat(slot.column) * (cell + gap),
                                   y: pad + CGFloat(2 - slot.row) * (cell + gap),
                                   width: cell, height: cell)
             addSubview(button)
+            buttons.append(button)
         }
+        refresh()
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
+    func refresh() {
+        let off = SpotStore.disabledSlots
+        for button in buttons {
+            guard let slot = Slot(rawValue: button.tag) else { continue }
+            let isOn = !off.contains(slot)
+            switch mode {
+            case .snap:
+                button.isEnabled = isOn
+                button.toolTip = isOn ? "\(slot.title)  (⌃⌥\(slot.letter))" : "\(slot.title) is turned off"
+            case .toggle:
+                button.state = isOn ? .on : .off
+                button.title = isOn ? slot.arrow : ""
+                button.toolTip = "\(slot.title): \(isOn ? "on" : "off")"
+            }
+        }
+    }
+
     @objc private func pick(_ sender: NSButton) {
         guard let slot = Slot(rawValue: sender.tag) else { return }
-        enclosingMenuItem?.menu?.cancelTracking()
+        if mode == .snap { enclosingMenuItem?.menu?.cancelTracking() }
         onPick?(slot)
     }
 }
@@ -496,10 +522,20 @@ func makeBarIcon(badge: Bool = false) -> NSImage {
     return image
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation {
     private var statusItem: NSStatusItem!
     private var hotKeys: HotKeys!
-    private static let biggerID = 100, smallerID = 101
+    private static let biggerID = 100, smallerID = 101, firstCustomID = 200
+    private let grid = GridView(mode: .snap)
+    private let toggleGrid = GridView(mode: .toggle)
+    private let menu = NSMenu()
+    private var slotItems: [NSMenuItem] = []
+    private var customItems: [NSMenuItem] = []
+    private let customHeader = NSMenuItem(title: "Custom Positions", action: nil, keyEquivalent: "")
+    private let saveItem = NSMenuItem(title: "Save Custom Position", action: #selector(saveFromMenuBar), keyEquivalent: "")
+    private let rightClicks = RightClickWatcher()
+    private let savedFlash = SnapOverlay()
+    private var pipIsOpen = false
     private let resizer = LiveResizer()
     private lazy var dragSnapper = DragSnapper(resizer: resizer)
     private let dragItem = NSMenuItem(title: "Snap When Dragging", action: #selector(toggleDragSnap), keyEquivalent: "")
@@ -514,11 +550,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.image = makeBarIcon()
 
-        let menu = NSMenu()
         menu.delegate = self
 
-        let grid = GridView()
-        grid.onPick = { [weak self] slot in self?.snap(slot) }
+        grid.onPick = { [weak self] slot in self?.snap(slot.spot) }
         let gridItem = NSMenuItem()
         gridItem.view = grid
         menu.addItem(gridItem)
@@ -530,12 +564,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for slot in Slot.allCases {
             let item = NSMenuItem(title: slot.title, action: #selector(menuSnap(_:)), keyEquivalent: slot.letter.lowercased())
             item.keyEquivalentModifierMask = [.control, .option]
-            item.tag = slot.rawValue
+            item.representedObject = slot.spot
             item.target = self
             menu.addItem(item)
-            if slot.column == 2 && slot.row < 2 { menu.addItem(.separator()) }
+            slotItems.append(item)
         }
+        menu.addItem(defaultPositionsItem())
+        menu.addItem(.separator())
 
+        menu.addItem(customHeader)      // refreshSpots() lists the saved positions below this
+        saveItem.target = self
+        menu.addItem(saveItem)
         menu.addItem(.separator())
         for (title, key, action) in [("Bigger", "=", #selector(bigger)), ("Smaller", "-", #selector(smaller))] {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
@@ -544,7 +583,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(item)
         }
         menu.addItem(.separator())
-        let hint = NSMenuItem(title: "Also: ⌃⌥ + numpad 1–9, + and −", action: nil, keyEquivalent: "")
+        let hint = NSMenuItem(title: "Also: ⌃⌥ + numpad for default positions", action: nil, keyEquivalent: "")
         hint.isEnabled = false
         menu.addItem(hint)
         UserDefaults.standard.register(defaults: ["dragSnap": true, "autoUpdateCheck": true])
@@ -570,18 +609,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             switch id {
             case AppDelegate.biggerID: self?.bigger()
             case AppDelegate.smallerID: self?.smaller()
-            default: if let slot = Slot(rawValue: id) { self?.snap(slot) }
+            case AppDelegate.firstCustomID...:
+                if let spot = SpotStore.custom.first(where: { $0.number == id - AppDelegate.firstCustomID }) { self?.snap(spot) }
+            default: if let slot = Slot(rawValue: id) { self?.snap(slot.spot) }
             }
         }
-        for key in [kVK_ANSI_Equal, kVK_ANSI_KeypadPlus] {
-            hotKeys.register(keyCode: key, modifiers: controlKey | optionKey, id: AppDelegate.biggerID)
-        }
-        for key in [kVK_ANSI_Minus, kVK_ANSI_KeypadMinus] {
-            hotKeys.register(keyCode: key, modifiers: controlKey | optionKey, id: AppDelegate.smallerID)
-        }
-        for slot in Slot.allCases {
-            hotKeys.register(keyCode: slot.letterKeyCode, modifiers: controlKey | optionKey, id: slot.rawValue)
-            hotKeys.register(keyCode: slot.keypadKeyCode, modifiers: controlKey | optionKey, id: slot.rawValue)
+        SpotStore.onChange = { [weak self] in self?.refreshSpots() }
+        refreshSpots()
+
+        rightClicks.onClick = { [weak self] window in self?.showMenu(on: window) }
+        if !rightClicks.start() {
+            // Starts as soon as the permission is granted, without a relaunch.
+            Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] timer in
+                if self?.rightClicks.start() != false { timer.invalidate() }
+            }
         }
 
         if !PiP.isTrusted { PiP.requestTrust() }
@@ -603,26 +644,169 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if PiP.isTrusted {
             accessItem.isHidden = true
             let count = PiP.windows().count
+            pipIsOpen = count > 0
             statusLine.title = count == 0 ? "No PiP window open" :
                 (count == 1 ? "1 PiP window found" : "\(count) PiP windows found")
         } else {
+            pipIsOpen = false
             accessItem.isHidden = false
             accessItem.title = "Grant Accessibility Access…"
             statusLine.title = "Needs Accessibility permission"
         }
     }
 
-    @objc private func menuSnap(_ sender: NSMenuItem) {
-        if let slot = Slot(rawValue: sender.tag) { snap(slot) }
+    // MARK: Positions
+
+    private func defaultPositionsItem() -> NSMenuItem {
+        let submenu = NSMenu()
+        let hint = NSMenuItem(title: "Click to turn on or off", action: nil, keyEquivalent: "")
+        submenu.addItem(hint)
+        toggleGrid.onPick = { SpotStore.disabledSlots.formSymmetricDifference([$0]) }
+        let gridItem = NSMenuItem()
+        gridItem.view = toggleGrid
+        submenu.addItem(gridItem)
+        for (title, action) in [("Turn All On", #selector(enableAllSlots)), ("Turn All Off", #selector(disableAllSlots))] {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            submenu.addItem(item)
+        }
+        let item = NSMenuItem(title: "Default Positions", action: nil, keyEquivalent: "")
+        item.submenu = submenu
+        return item
     }
 
-    private func snap(_ slot: Slot) {
+    @objc private func enableAllSlots() { SpotStore.disabledSlots = [] }
+    @objc private func disableAllSlots() { SpotStore.disabledSlots = Set(Slot.allCases) }
+
+    /// Brings the menu and shortcuts in line with which positions exist and are on.
+    private func refreshSpots() {
+        let off = SpotStore.disabledSlots, custom = SpotStore.custom
+        grid.refresh()
+        toggleGrid.refresh()
+        for (slot, item) in zip(Slot.allCases, slotItems) { item.isHidden = off.contains(slot) }
+
+        customItems.forEach(menu.removeItem)
+        customItems = custom.map(customItem)
+        let start = menu.index(of: customHeader) + 1
+        for (offset, item) in customItems.enumerated() { menu.insertItem(item, at: start + offset) }
+
+        // Positions that are off give their shortcut back to other apps.
+        let modifiers = controlKey | optionKey
+        hotKeys.unregisterAll()
+        for slot in Slot.allCases where !off.contains(slot) {
+            hotKeys.register(keyCode: slot.letterKeyCode, modifiers: modifiers, id: slot.rawValue)
+            hotKeys.register(keyCode: slot.keypadKeyCode, modifiers: modifiers, id: slot.rawValue)
+        }
+        let digits = [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9]
+        for number in custom.compactMap(\.number) where digits.indices.contains(number - 1) {
+            hotKeys.register(keyCode: digits[number - 1], modifiers: modifiers, id: AppDelegate.firstCustomID + number)
+        }
+        for key in [kVK_ANSI_Equal, kVK_ANSI_KeypadPlus] {
+            hotKeys.register(keyCode: key, modifiers: modifiers, id: AppDelegate.biggerID)
+        }
+        for key in [kVK_ANSI_Minus, kVK_ANSI_KeypadMinus] {
+            hotKeys.register(keyCode: key, modifiers: modifiers, id: AppDelegate.smallerID)
+        }
+    }
+
+    /// A saved position in the menu-bar menu, with its own submenu.
+    private func customItem(_ spot: Spot) -> NSMenuItem {
+        let submenu = NSMenu()
+        let go = NSMenuItem(title: "Move Here", action: #selector(menuSnap(_:)), keyEquivalent: spot.number.map(String.init) ?? "")
+        go.keyEquivalentModifierMask = [.control, .option]
+        submenu.addItem(go)
+        submenu.addItem(NSMenuItem(title: "Rename…", action: #selector(renameSpot(_:)), keyEquivalent: ""))
+        submenu.addItem(NSMenuItem(title: "Delete", action: #selector(deleteSpot(_:)), keyEquivalent: ""))
+        for item in submenu.items {
+            item.target = self
+            item.representedObject = spot
+        }
+        let item = NSMenuItem(title: spot.name, action: nil, keyEquivalent: "")
+        item.submenu = submenu
+        return item
+    }
+
+    /// The menu shown when a PiP window is right-clicked.
+    func contextMenu(for window: AXUIElement, frame: CGRect) -> NSMenu {
+        let menu = NSMenu()
+        func add(_ title: String, _ action: Selector, _ object: Any, key: String = "") {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            item.keyEquivalentModifierMask = [.control, .option]
+            item.target = self
+            item.representedObject = object
+            menu.addItem(item)
+        }
+        add("Save Custom Position", #selector(saveFromRightClick(_:)), window)
+        let custom = SpotStore.custom
+        if !custom.isEmpty {
+            menu.addItem(.separator())
+            for spot in custom {
+                add("Move to \(spot.name)", #selector(menuSnap(_:)), spot, key: spot.number.map(String.init) ?? "")
+            }
+        }
+        if let here = PiP.snappedSpot(of: window, frame: frame), here.isCustom {
+            menu.addItem(.separator())
+            add("Rename \(here.name)…", #selector(renameSpot(_:)), here)
+            add("Delete \(here.name)", #selector(deleteSpot(_:)), here)
+        }
+        return menu
+    }
+
+    private func showMenu(on window: AXUIElement) {
+        guard let frame = PiP.frame(of: window) else { return }
+        contextMenu(for: window, frame: frame).popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+
+    @objc private func saveFromRightClick(_ sender: NSMenuItem) {
+        guard let object = sender.representedObject else { return }
+        save(object as! AXUIElement)
+    }
+
+    @objc private func saveFromMenuBar() {
+        guard let window = PiP.windows().first else {
+            NSSound.beep()
+            return
+        }
+        save(window)
+    }
+
+    private func save(_ window: AXUIElement) {
+        guard let frame = PiP.frame(of: window), let spot = SpotStore.save(frame: frame) else {
+            NSSound.beep()
+            return
+        }
+        PiP.place(window, in: spot)
+        // Flash an outline around the window to confirm.
+        savedFlash.show(axFrame: frame.insetBy(dx: -10, dy: -10))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in self?.savedFlash.hide() }
+    }
+
+    @objc private func renameSpot(_ sender: NSMenuItem) {
+        guard let spot = sender.representedObject as? Spot else { return }
+        let field = NSTextField(string: spot.name)
+        field.frame = NSRect(x: 0, y: 0, width: 240, height: 24)
+        guard ask("Rename \(spot.name)", "", ["Rename", "Cancel"], field: field) == 0 else { return }
+        let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty { SpotStore.rename(spot.id, to: name) }
+    }
+
+    @objc private func deleteSpot(_ sender: NSMenuItem) {
+        if let spot = sender.representedObject as? Spot { SpotStore.delete(spot.id) }
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool { item !== saveItem || pipIsOpen }
+
+    @objc private func menuSnap(_ sender: NSMenuItem) {
+        if let spot = sender.representedObject as? Spot { snap(spot) }
+    }
+
+    private func snap(_ spot: Spot) {
         guard PiP.isTrusted else {
             PiP.requestTrust()
             return
         }
         resizer.stop()
-        if PiP.snap(to: slot) == 0 { NSSound.beep() }
+        if PiP.snap(to: spot) == 0 { NSSound.beep() }
     }
 
     @objc private func bigger() { resize(by: PiP.resizeStep) }
@@ -708,11 +892,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// Shows an alert and returns the index of the button pressed.
-    private func ask(_ title: String, _ text: String, _ buttons: [String]) -> Int {
+    private func ask(_ title: String, _ text: String, _ buttons: [String], field: NSTextField? = nil) -> Int {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = text
         buttons.forEach { alert.addButton(withTitle: $0) }
+        if let field {
+            alert.accessoryView = field
+            alert.window.initialFirstResponder = field
+        }
         NSApp.activate(ignoringOtherApps: true)
         return alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
     }
@@ -737,7 +925,7 @@ if CommandLine.arguments.contains("--dump") {
     }
     for slot in Slot.allCases {
         if let screen = NSScreen.main {
-            let p = PiP.target(for: slot, size: CGSize(width: 480, height: 270), on: screen)
+            let p = PiP.target(for: slot.spot, size: CGSize(width: 480, height: 270), on: screen)
             print("  \(slot.title): \(p)")
         }
     }
@@ -751,7 +939,7 @@ do {
     let args = CommandLine.arguments
     var ran = true
     if let i = args.firstIndex(of: "--snap"), i + 1 < args.count, let n = Int(args[i + 1]), let slot = Slot(rawValue: n) {
-        PiP.snap(to: slot)
+        PiP.snap(to: slot.spot)
     } else if args.contains("--bigger") || args.contains("--smaller"), let window = PiP.windows().first {
         _ = commandLineResizer.scale(window, by: args.contains("--bigger") ? PiP.resizeStep : 1 / PiP.resizeStep)
     } else {
