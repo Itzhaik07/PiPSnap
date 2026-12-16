@@ -464,7 +464,8 @@ final class GridView: NSView {
 }
 
 /// Menu-bar icon: a screen outline with the 3×3 snap grid and a PiP window in the top-right slot.
-func makeBarIcon() -> NSImage {
+/// `badge` adds a dot in the corner when an update is waiting.
+func makeBarIcon(badge: Bool = false) -> NSImage {
     let image = NSImage(size: NSSize(width: 22, height: 16), flipped: true) { _ in
         NSColor.black.set()
         let outline = NSBezierPath(roundedRect: NSRect(x: 0.75, y: 0.75, width: 20.5, height: 14.5),
@@ -474,16 +475,24 @@ func makeBarIcon() -> NSImage {
 
         let cols: [CGFloat] = [5.6, 11, 16.4], rows: [CGFloat] = [4.9, 8, 11.1]
         for (r, y) in rows.enumerated() {
-            for (c, x) in cols.enumerated() where !(r == 0 && c == 2) {
+            // The right column belongs to the PiP window and, when shown, the badge.
+            for (c, x) in cols.enumerated() where !(c == 2 && (r == 0 || badge)) {
                 NSBezierPath(ovalIn: NSRect(x: x - 0.9, y: y - 0.9, width: 1.8, height: 1.8)).fill()
             }
         }
         NSBezierPath(roundedRect: NSRect(x: 13.4, y: 3.2, width: 5.4, height: 3.4),
                      xRadius: 1, yRadius: 1).fill()
+        if badge {
+            let context = NSGraphicsContext.current
+            context?.compositingOperation = .clear
+            NSBezierPath(ovalIn: NSRect(x: 12.6, y: 6.9, width: 11, height: 11)).fill()
+            context?.compositingOperation = .sourceOver
+            NSBezierPath(ovalIn: NSRect(x: 15, y: 9, width: 6.5, height: 6.5)).fill()
+        }
         return true
     }
     image.isTemplate = true
-    image.accessibilityDescription = "PiPSnap"
+    image.accessibilityDescription = badge ? "PiPSnap, update available" : "PiPSnap"
     return image
 }
 
@@ -496,6 +505,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let dragItem = NSMenuItem(title: "Snap When Dragging", action: #selector(toggleDragSnap), keyEquivalent: "")
     private let accessItem = NSMenuItem(title: "", action: #selector(openAccessibilitySettings), keyEquivalent: "")
     private let updateItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+    private let autoUpdateItem = NSMenuItem(title: "Check Automatically", action: #selector(toggleAutoUpdate), keyEquivalent: "")
+    private var updateTimer: Timer?
     private var isUpdating = false
     private let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
 
@@ -536,7 +547,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let hint = NSMenuItem(title: "Also: ⌃⌥ + numpad 1–9, + and −", action: nil, keyEquivalent: "")
         hint.isEnabled = false
         menu.addItem(hint)
-        UserDefaults.standard.register(defaults: ["dragSnap": true])
+        UserDefaults.standard.register(defaults: ["dragSnap": true, "autoUpdateCheck": true])
         dragSnapper.snapsOnDrag = UserDefaults.standard.bool(forKey: "dragSnap")
         dragItem.target = self
         dragItem.state = dragSnapper.snapsOnDrag ? .on : .off
@@ -549,6 +560,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(version)
         updateItem.target = self
         menu.addItem(updateItem)
+        autoUpdateItem.target = self
+        menu.addItem(autoUpdateItem)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit PiPSnap", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         statusItem.menu = menu
@@ -572,6 +585,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         if !PiP.isTrusted { PiP.requestTrust() }
+
+        autoUpdateItem.state = UserDefaults.standard.bool(forKey: "autoUpdateCheck") ? .on : .off
+        if let known = UserDefaults.standard.string(forKey: "availableVersion"),
+           Updater.isNewer(known, than: Updater.currentVersion) {
+            displayAvailable(known)
+        }
+        // Looks hourly whether a day has passed, so sleep or being offline only delays a check.
+        let timer = Timer(timeInterval: 3600, repeats: true) { [weak self] _ in self?.checkQuietlyIfDue() }
+        timer.tolerance = 600
+        RunLoop.main.add(timer, forMode: .common)
+        updateTimer = timer
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in self?.checkQuietlyIfDue() }
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -621,13 +646,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.set(dragSnapper.snapsOnDrag, forKey: "dragSnap")
     }
 
+    @objc private func toggleAutoUpdate() {
+        let enabled = autoUpdateItem.state == .off
+        autoUpdateItem.state = enabled ? .on : .off
+        UserDefaults.standard.set(enabled, forKey: "autoUpdateCheck")
+        if enabled { checkQuietlyIfDue() }
+    }
+
+    /// The daily check. It never opens a window: a new version shows up as a dot on the icon
+    /// and in the menu. Errors are ignored and tried again within the hour.
+    private func checkQuietlyIfDue() {
+        let defaults = UserDefaults.standard
+        guard defaults.bool(forKey: "autoUpdateCheck"), !isUpdating else { return }
+        // Also check when the last check is in the future, e.g. after the clock was corrected.
+        if let last = defaults.object(forKey: "lastUpdateCheck") as? Date,
+           (0..<86_400).contains(Date().timeIntervalSince(last)) { return }
+        Task { @MainActor in
+            do { showAvailable(try await Updater.check()?.version) } catch {}
+        }
+    }
+
+    /// Remembers the result of a successful check; nil means up to date.
+    private func showAvailable(_ version: String?) {
+        UserDefaults.standard.set(Date(), forKey: "lastUpdateCheck")
+        UserDefaults.standard.set(version, forKey: "availableVersion")
+        displayAvailable(version)
+    }
+
+    private func displayAvailable(_ version: String?) {
+        updateItem.title = version.map { "Update to PiPSnap \($0)…" } ?? "Check for Updates…"
+        statusItem.button?.image = makeBarIcon(badge: version != nil)
+    }
+
     @objc private func checkForUpdates() {
         guard !isUpdating else { return }
         isUpdating = true
         Task { @MainActor in
             defer { isUpdating = false }
             do {
-                guard let release = try await Updater.check() else {
+                let found = try await Updater.check()
+                showAvailable(found?.version)
+                guard let release = found else {
                     _ = ask("You're up to date", "PiPSnap \(Updater.currentVersion) is the latest version.", ["OK"])
                     return
                 }
@@ -733,7 +792,7 @@ if let i = CommandLine.arguments.firstIndex(of: "--render-bar-icon"), i + 1 < Co
     NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
     NSColor.white.setFill()
     NSRect(x: 0, y: 0, width: 22, height: 16).fill()
-    makeBarIcon().draw(in: NSRect(x: 0, y: 0, width: 22, height: 16))
+    makeBarIcon(badge: CommandLine.arguments.contains("--badge")).draw(in: NSRect(x: 0, y: 0, width: 22, height: 16))
     NSGraphicsContext.current = nil
     try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: CommandLine.arguments[i + 1]))
     exit(0)
